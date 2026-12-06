@@ -49,6 +49,10 @@ SELECT_MAX_OUTPUT = 8192
 GARBAGE_PENALTY = 2.0
 ASTRA_MAX_OUTPUT = 22000
 EFFORT_MAX_OUTPUT = {"xhigh": 44000, "max": 64000}
+WALL_CAP = 42000  # the most output tokens any request asks for (_dispatch; the budget still plans with the caps above): the
+# provider ends a reply stream at about 900 s and writes 48-50 output tokens a second, so a reply that reaches 42,000 tokens
+# ends by about 871 s, "incomplete" (reason max_output_tokens) with its usage
+WALL_RESEND_OFFSET = 7000  # a max whole rewrite capped at WALL_CAP is sent once more at its step's fallback, at this request id offset
 GRID_WEIGHT = 0.25
 PARENT_MARGIN = 0.25
 JOIN_ATTEMPTS = 6
@@ -765,6 +769,7 @@ class Pipeline:
         self.ask_cap = GATE_LOW_MAX_OUTPUT  # below the full limit: a gate ask's output cap (plan.late_ask_cap after the switch)
         self.plan = StagePlan(drafts=(), steps=())
         self.salt = 0
+        self.capped: set[int] = set()  # request ids whose reply stopped at its output cap (incomplete, reason max_output_tokens)
 
     def wrap(self, raw: str, wrapper: str | None = None) -> str:
         return normalize(raw, self.wrapper if wrapper is None else wrapper)
@@ -1095,7 +1100,7 @@ class Pipeline:
             "store": False,
             "service_tier": "default",
             "reasoning": {"effort": call.effort},
-            "max_output_tokens": call.max_output_tokens,
+            "max_output_tokens": min(call.max_output_tokens, WALL_CAP),
             "instructions": call.instructions,
             "input": cast(ResponseInputParam, [{"role": "user", "content": call.content}]),
         }
@@ -1106,6 +1111,8 @@ class Pipeline:
             usage = result.usage
             if usage is None:
                 raise CallFailed(f"call {call.request_id}: reply without usage")
+            if result.status == "incomplete" and getattr(result.incomplete_details, "reason", None) == "max_output_tokens":
+                self.capped.add(call.request_id)  # a valid reply with its usage that writes no module (advance may re-send)
             return result if result.status == "completed" else None
         except APIConnectionError as error:
             raise
@@ -1610,6 +1617,7 @@ class Pipeline:
     def advance(self, pool: ThreadPoolExecutor, survivors: list[Candidate], step: Step, index: int) -> list[Candidate]:
         select_id = SELECT_ID + 10 * (index + 1)
         calls, names, owners = [], [], []
+        made: list[tuple[Candidate, str, str]] = []  # each call's parent, focus and extra (for a re-send of a capped max rewrite)
         bases: dict[int, str] = {}
         asks = tuple(self.gate_reserve(step.gate_views)) if LOW_BUDGET else ()  # at the full limit no room is kept for them
         held = []  # below the full limit: the rewrites this round has admitted, each with its gate asks
@@ -1632,12 +1640,28 @@ class Pipeline:
                     bases[len(calls)] = parent.raw
                 calls.append(call)
                 names.append(f"r{index}.{position}.{number}")
+                made.append((parent, focus, extra))
                 owners.append(position)
         sent = self.budget.calls
         children = self.modules(pool, calls, names, bases if step.patch else None)
         if LOW_BUDGET and (self.budget.calls == sent or any((one.model, one.effort) not in self.plan.steps[index].rewrites
                                                              for one in calls)):
             self.cut = True  # dropped, not admitted, lowered by the planner or sent at its fallback
+        for k, call in enumerate(calls):  # a max whole rewrite whose reply stopped at WALL_CAP wrote no module: the round is sent
+            # once more at the step's fallback (request id + WALL_RESEND_OFFSET), admitted as any rewrite of this round, else
+            # left out. With no capped reply nothing is sent here
+            if (children[k] is not None or call.request_id not in self.capped or call.effort != "max" or step.patch
+                    or not step.fallback or step.fallback[1] == "max"):
+                continue
+            parent, focus, extra = made[k]
+            again = self.rewrite_call(call.request_id + WALL_RESEND_OFFSET, *step.fallback, parent, focus, extra, step.patch)
+            if LOW_BUDGET:
+                waiting = tuple(ask for child, one in zip(children, calls, strict=True) if child is not None for ask in one.asks)
+                if not (self.fits(again, waiting, asks) and self.fits_hard(again)):
+                    continue  # sent only with room left for the asks of the gate that judges it
+                again.asks = asks
+                self.cut = True  # sent at its fallback
+            children[k] = self.modules(pool, [again], [names[k]])[0]
         for owner, child in zip(owners, children, strict=True):
             if child is not None:
                 child.parent = survivors[owner]
