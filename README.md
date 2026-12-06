@@ -1,7 +1,7 @@
 # Image-to-Three.js miner
 
-The newest supported model handles every step, from the first draft to the last rewrite, through the competition witness.
-A rewrite stays only when its renders get closer to the image, and the final module follows the photo's viewing angle.
+Drafts and full rewrites come from the newest supported model at its highest effort for most rounds, followed by two
+smaller patch rounds; the chain ends after round 13 and the final module follows the photo's viewing angle.
 When the photo shows a low object from above, the chosen module is pitched toward the camera before it is handed back
 (renders only, no model calls; `miner404/tilt.py`).
 
